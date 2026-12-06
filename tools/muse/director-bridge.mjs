@@ -189,6 +189,17 @@ const server = http.createServer(async (req, res) => {
     } catch (e) { return send(500, { ok: false, error: String(e).slice(0, 120) }); }
   }
 
+  if (req.method === 'GET' && url.pathname === '/feed') {
+    try {
+      const feed = await withPage((p) => readFeed(p));
+      const blocks = feed.text.split('助手消息：').slice(1).map((s) => {
+        const stop = s.search(/用户消息：|助手消息：/);
+        return (stop > 0 ? s.slice(0, stop) : s).trim();
+      }).filter(Boolean);
+      return send(200, { ok: true, count: blocks.length, working: feed.working, atBottom: feed.atBottom, blocks: blocks.slice(-20) });
+    } catch (e) { return send(500, { ok: false, error: String(e).slice(0, 120) }); }
+  }
+
   if (req.method === 'GET' && url.pathname === '/v1/muse/approvals') {
     try { const cards = await readApprovals(); return send(200, { ok: true, cards, count: cards.length }); }
     catch (e) { return send(500, { ok: false, error: String(e).slice(0, 120) }); }

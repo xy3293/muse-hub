@@ -1,4 +1,4 @@
-# muse CLI — 直接给 Muse 会话下指令
+﻿# muse CLI — 直接给 Muse 会话下指令
 
 一条命令把指令送进某个 Muse 会话并取回回复。所有 Muse 会话（总控 + 三节点）都能这样驱动。
 
@@ -73,3 +73,14 @@ node work/director-bridge.mjs 8790 100.118.194.61 9225
 - `POST /v1/muse/approvals/<text>` → 批准文本包含 `<text>` 的卡
 
 开机恢复：`start-all.ps1` 已把它注册为计划任务 `MuseDirectorBridge`。
+
+## watch：盯着一个新回复（长任务用）
+
+```bash
+muse watch director                    # 每 5 秒轮询，打印新出现的助手消息
+MUSE_WATCH_MS=2000 muse watch director # 改轮询间隔
+```
+
+只支持 `director`（节点桥没有 `/feed` 端点）。适合"下完指令后不想反复调用"的场景：先 `muse director "..."`（可能超时返回），再挂 `watch` 看它什么时候回。
+
+输出编码：Windows 下 `muse.cmd` 已内置 `chcp 65001`，中文不会乱码。
