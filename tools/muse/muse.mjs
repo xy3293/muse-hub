@@ -35,7 +35,7 @@ async function health(target) {
 }
 
 async function send(target, text) {
-  const r = await fetch(ep(target, '/v1/chat/completions'), {
+  const r = await fetch(ep(target, '/v1/chat/completions?timeout=' + TIMEOUT), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'muse', messages: [{ role: 'user', content: text }] }),
@@ -143,5 +143,11 @@ const out = await send(target, text);
 if (out.needsApproval) {
   console.log('[blocked] needs approval; run: muse cards ' + target);
   process.exit(3);
+}
+if (out.noReply) {
+  console.log(`[timeout] 已送达但 ${Math.round(TIMEOUT / 1000)}s 内没抓到回复，可能仍在执行。`);
+  if (out.diag) console.log('[diag] ' + JSON.stringify(out.diag));
+  console.log(`[next] muse watch ${target}   # 挂机等它的回复`);
+  process.exit(4);
 }
 console.log(out.reply || `(empty reply, status ${out.status})`);
