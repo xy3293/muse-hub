@@ -4,9 +4,9 @@
 
 - **编号**：T-081
 - **标题**：任务中心：表前移、统计后移、排序、合并重复状态列
-- **负责人**：Codex
-- **状态**：待领（由总控在 BOARD.md 登记）
-版本：v1
+- **负责人**：Antigravity
+- **状态**：进行中（由总控在 BOARD.md 登记）
+版本：v2
 - **Issue**：https://github.com/xy3293/muse-hub/issues/76
 - **合同版本**：`contract_revision`（即任务书版本 `版本：vN`；执行以认领时的版本为准）
 - **运行标识**：`run_id`（复用 checkpoint-spec §3 已有字段；一次逻辑执行一个稳定标识）
@@ -35,7 +35,7 @@ Chen 2026-11-20 02:19 直令：把控制台同时发给 GPT 与 Gemini 评价并
 - 默认按 Task ID 升序排序，老任务占前排。
 - T-075 新加的“等定时触发 · 11-20 10:00”徽章（T-076 已落地）非常实用，但混在两个“进行中”标签旁边辨识度被稀释。
 
-## 工作内容（Tower 仓库 `~/workspace/muse-control-tower-integration`，分支 `codex/T-081`）
+## 工作内容（Tower 仓库 `~/workspace/muse-control-tower-integration`，分支 `antigravity/T-081`）
 
 ### 1. 表前移、统计后移
 
