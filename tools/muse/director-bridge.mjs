@@ -1,14 +1,19 @@
 // Director bridge: expose the 总控 Muse session (CDP 9225) as an HTTP API,
 // same shape as the node bridges, so agy / any CLI can drive it.
+//
+// v2 fix (2026-12-07): the chat feed is lazily rendered and the page sits at
+// scrollTop=0, so document.body.innerText only ever contained OLD messages.
+// Now we (a) scroll the real scroller to the bottom, (b) read the feed subtree
+// instead of body, (c) count assistant bubbles to detect genuinely new replies.
 import http from 'node:http';
 import { chromium } from 'playwright-core';
 
 const PORT = Number(process.argv[2] || 8790);
 const BIND = process.argv[3] || '100.118.194.61';
-const CDP = 9255; // overridden below
 const CDP_PORT = Number(process.argv[4] || 9225);
 
 const APPROVE_LABELS = ['允许一次', '允许', '批准', '总是允许此站点'];
+const WORKING_RE_SRC = '停止任务|正在工作';
 
 async function withPage(fn) {
   const b = await chromium.connectOverCDP('http://127.0.0.1:' + CDP_PORT);
@@ -20,13 +25,42 @@ async function withPage(fn) {
   } finally { await b.close().catch(() => {}); }
 }
 
-const WORKING_RE = /停止任务|正在工作/;
+// runs inside the page: scroll the feed to the bottom and return its text
+const READ_FEED_SRC = `(() => {
+  const feed = document.querySelector('[class*="chat-feed"]');
+  let scroller = null;
+  let node = feed;
+  while (node && node !== document.body) {
+    if (node.scrollHeight > node.clientHeight + 40 && node.clientHeight > 120) { scroller = node; break; }
+    node = node.parentElement;
+  }
+  if (scroller) {
+    scroller.scrollTop = scroller.scrollHeight;
+    scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+  }
+  window.scrollTo(0, document.body.scrollHeight);
+  const root = feed || document.body;
+  const text = root.innerText || '';
+  return {
+    text,
+    count: (text.match(/助手消息：/g) || []).length,
+    working: /${WORKING_RE_SRC}/.test(document.body.innerText),
+    scrollTop: scroller ? scroller.scrollTop : null,
+    scrollHeight: scroller ? scroller.scrollHeight : null,
+    clientHeight: scroller ? scroller.clientHeight : null,
+    atBottom: scroller ? (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop) < 40 : null,
+    feedFound: !!feed,
+  };
+})()`;
 
-function commonPrefixLen(a, b) {
-  const n = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < n && a[i] === b[i]) i++;
-  return i;
+async function readFeed(p) {
+  const r = await p.evaluate(READ_FEED_SRC);
+  if (r.feedFound && r.atBottom === false) {
+    // one more nudge: some virtual lists need two scroll ticks
+    await p.waitForTimeout(400);
+    return await p.evaluate(READ_FEED_SRC);
+  }
+  return r;
 }
 
 function lastAssistantBlock(text) {
@@ -45,8 +79,10 @@ function lastAssistantBlock(text) {
 
 async function sendAndWait(text, timeoutMs = 120000) {
   return withPage(async (p) => {
-    const prev = await p.evaluate(() => document.body.innerText);
-    const prevBlock = lastAssistantBlock(prev) || '';
+    const before = await readFeed(p);
+    const beforeCount = before.count;
+    const beforeBlock = lastAssistantBlock(before.text) || '';
+
     const ta = await p.$('textarea');
     if (!ta) throw new Error('composer missing');
     await ta.click();
@@ -55,81 +91,37 @@ async function sendAndWait(text, timeoutMs = 120000) {
     await p.keyboard.press('Enter');
 
     const t0 = Date.now();
-    let lastBlock = prevBlock;
+    const diag = { beforeCount, beforeBlock: beforeBlock.slice(0, 60), sawWorking: false, samples: [] };
+    let lastBlock = '';
     let stable = 0;
+    let lastCount = beforeCount;
 
     while (Date.now() - t0 < timeoutMs) {
       await p.waitForTimeout(1500);
-      const snap = await p.evaluate((re) => ({
-        text: document.body.innerText,
-        working: new RegExp(re).test(document.body.innerText),
-      }), WORKING_RE.source);
+      const snap = await readFeed(p);
+      if (snap.working) diag.sawWorking = true;
+      lastCount = snap.count;
+      if (diag.samples.length < 6) diag.samples.push(`${Math.round((Date.now() - t0) / 1000)}s c=${snap.count} w=${snap.working ? 1 : 0} bottom=${snap.atBottom}`);
 
+      const grew = snap.count > beforeCount;
       const block = lastAssistantBlock(snap.text) || '';
-      if (block && block !== prevBlock) {
+      const blockChanged = block && block !== beforeBlock;
+
+      if (grew || blockChanged) {
         if (block === lastBlock) {
           stable++;
-          if (stable >= 2 && !snap.working) return block;
+          if (stable >= 2 && !snap.working) {
+            diag.elapsedMs = Date.now() - t0;
+            return block || '(empty block)';
+          }
         } else { lastBlock = block; stable = 0; }
       }
     }
-    return lastBlock && lastBlock !== prevBlock ? lastBlock : '(sent, no visible reply yet)';
-  });
-}
 
-async function sendAndWaitRaw(text, timeoutMs = 120000) {
-  return withPage(async (p) => {
-    const before = await p.evaluate(() => document.body.innerText);
-    const ta = await p.$('textarea');
-    if (!ta) throw new Error('composer missing');
-    await ta.click();
-    await p.keyboard.insertText(text);
-    await p.waitForTimeout(150);
-    await p.keyboard.press('Enter');
-
-    const t0 = Date.now();
-    let sawWorking = false;
-    let lastLen = 0;
-    let stable = 0;
-
-    // phase 1: wait until the agent starts working (<=25s)
-    while (Date.now() - t0 < 25000) {
-      await p.waitForTimeout(1000);
-      const working = await p.evaluate((re) => new RegExp(re).test(document.body.innerText), WORKING_RE.source);
-      if (working) { sawWorking = true; break; }
-    }
-
-    // phase 2: wait until output grows and settles (or until timeout)
-    while (Date.now() - t0 < timeoutMs) {
-      await p.waitForTimeout(1500);
-      const snap = await p.evaluate((re) => ({
-        len: document.body.innerText.length,
-        working: new RegExp(re).test(document.body.innerText),
-        text: document.body.innerText,
-      }), WORKING_RE.source);
-
-      const grew = snap.len > before.length + 10;
-      if (grew) {
-        if (snap.len === lastLen) {
-          stable++;
-          if (stable >= 2 && !snap.working) {
-            const cut = commonPrefixLen(before, snap.text);
-            return snap.text.slice(cut).trim() || '(reply captured but empty after trim)';
-          }
-        } else { lastLen = snap.len; stable = 0; }
-      }
-      if (grew && !snap.working && !sawWorking) {
-        const cut = commonPrefixLen(before, snap.text);
-        const diff = snap.text.slice(cut).trim();
-        if (diff.length > 0) return diff;
-      }
-    }
-
-    const finalText = await p.evaluate(() => document.body.innerText);
-    const cut = commonPrefixLen(before, finalText);
-    const diff = finalText.slice(cut).trim();
-    if (diff) return diff;
-    return sawWorking ? '(timeout: agent still working)' : '(sent, no visible reply yet)';
+    if (lastBlock) return lastBlock;
+    diag.elapsedMs = Date.now() - t0;
+    diag.lastCount = lastCount;
+    return `__NO_REPLY__ ${JSON.stringify(diag)}`;
   });
 }
 
@@ -183,10 +175,17 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/v1/health')) {
     try {
       const info = await withPage(async (p) => {
-        const t = await p.evaluate(() => document.body.innerText);
-        return { composerReady: !!(await p.$('textarea')), loggedIn: !/登录Muse|使用其他账户/.test(t), working: /停止任务|正在工作/.test(t) };
+        const feed = await readFeed(p);
+        return { composerReady: !!(await p.$('textarea')), loggedIn: !/登录Muse|使用其他账户/.test(feed.text), working: feed.working, feedFound: feed.feedFound, assistantBubbles: feed.count, atBottom: feed.atBottom };
       });
       return send(200, { ok: true, role: 'director', ...info });
+    } catch (e) { return send(500, { ok: false, error: String(e).slice(0, 120) }); }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/debug') {
+    try {
+      const feed = await withPage((p) => readFeed(p));
+      return send(200, { ok: true, feedFound: feed.feedFound, assistantBubbles: feed.count, working: feed.working, scroll: { top: feed.scrollTop, height: feed.scrollHeight, client: feed.clientHeight, atBottom: feed.atBottom }, lastBlock: (lastAssistantBlock(feed.text) || '').slice(0, 300) });
     } catch (e) { return send(500, { ok: false, error: String(e).slice(0, 120) }); }
   }
 
@@ -200,6 +199,7 @@ const server = http.createServer(async (req, res) => {
     for await (const c of req) body += c;
     let match = '';
     try { match = JSON.parse(body || '{}').text || ''; } catch {}
+    if (!match) match = decodeURIComponent(url.pathname.split('/').pop() || '');
     const used = await approveCard(match);
     return send(200, { ok: !!used, used });
   }
@@ -215,13 +215,21 @@ const server = http.createServer(async (req, res) => {
     if (!text) return send(400, { ok: false, error: 'empty text' });
     try {
       const reply = await sendAndWait(text, Number(url.searchParams.get('timeout') || 120000));
-      return send(200, { ok: true, needsApproval: false, choices: [{ index: 0, message: { role: 'assistant', content: reply } }], reply });
+      const noReply = reply.startsWith('__NO_REPLY__');
+      return send(200, {
+        ok: true,
+        needsApproval: false,
+        noReply,
+        choices: [{ index: 0, message: { role: 'assistant', content: noReply ? '' : reply } }],
+        reply: noReply ? '' : reply,
+        diag: noReply ? reply.replace('__NO_REPLY__ ', '') : undefined,
+      });
     } catch (e) { return send(500, { ok: false, error: String(e).slice(0, 160) }); }
   }
 
-  send(404, { ok: false, error: 'not found', routes: ['GET /health', 'GET /v1/muse/approvals', 'POST /v1/muse/approvals/:text', 'POST /v1/chat/completions', 'POST /send'] });
+  send(404, { ok: false, error: 'not found', routes: ['GET /health', 'GET /debug', 'GET /v1/muse/approvals', 'POST /v1/muse/approvals/:text', 'POST /v1/chat/completions', 'POST /send'] });
 });
 
 server.listen(PORT, BIND, () => {
-  console.log(`director bridge on http://${BIND}:${PORT} -> CDP ${CDP_PORT}`);
+  console.log(`director bridge v2 on http://${BIND}:${PORT} -> CDP ${CDP_PORT}`);
 });
